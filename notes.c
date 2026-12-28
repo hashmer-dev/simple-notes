@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <commdlg.h>
+#include <dwmapi.h>
 #include <shellapi.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -21,14 +22,34 @@
 #include "resource.h"
 
 #define APP_NAME            L"Simple Notes"
-#define WINDOW_CLASS_NAME   L"SimpleNotesMainWindow"
-#define MAX_FILE_BYTES      (64u * 1024u * 1024u) /* 64 MB safety cap */
+#define WINDOW_CLASS_NAME   L"SimpleNotesGlassWindow"
+#define MAX_FILE_BYTES      (64u * 1024u * 1024u)
 #define EDIT_SUBCLASS_ID    1
 #define ZOOM_MIN            25
 #define ZOOM_MAX            500
 #define ZOOM_STEP           10
 #define DEFAULT_FONT_PT     11
 #define DEFAULT_FONT_NAME   L"Segoe UI"
+
+/* DWM & Windows 10/11 Undocumented Accent definitions for native glassmorphism */
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWA_SYSTEMBACKDROP_TYPE
+#define DWMWA_SYSTEMBACKDROP_TYPE 38
+#endif
+#ifndef DWMWCP_ROUND
+#define DWMWCP_ROUND 2
+#endif
+#ifndef DWMSBT_MAINWINDOW
+#define DWMSBT_MAINWINDOW 2
+#endif
+#ifndef DWMSBT_TRANSIENTWINDOW
+#define DWMSBT_TRANSIENTWINDOW 3
+#endif
 
 typedef enum {
     ENC_UTF8 = 0,
@@ -38,21 +59,65 @@ typedef enum {
 } FileEncoding;
 
 typedef UINT (WINAPI *GetDpiForWindowProc)(HWND);
+typedef HRESULT (WINAPI *DwmSetWindowAttributeProc)(HWND, DWORD, LPCVOID, DWORD);
+typedef HRESULT (WINAPI *DwmExtendFrameIntoClientAreaProc)(HWND, const MARGINS *);
+
+typedef struct {
+    int   AccentState;
+    int   AccentFlags;
+    DWORD GradientColor;
+    int   AnimationId;
+} ACCENT_POLICY;
+
+typedef struct {
+    int   Attribute;
+    PVOID Data;
+    ULONG SizeOfData;
+} WINDOWCOMPOSITIONATTRIBDATA;
+
+typedef BOOL (WINAPI *SetWindowCompositionAttributeProc)(HWND, WINDOWCOMPOSITIONATTRIBDATA *);
+
+/* Toolbar pill definitions */
+#define IDM_VIEW_DARKMODE   3007
+
+typedef struct {
+    int         id;
+    const WCHAR *label;
+    int         widthDp;
+    RECT        rc;
+    bool        isToggle;
+} PillButton;
+
+static PillButton g_pills[] = {
+    { IDM_FILE_NEW,        L"New",       56, {0}, false },
+    { IDM_FILE_OPEN,       L"Open",      60, {0}, false },
+    { IDM_FILE_SAVE,       L"Save",      58, {0}, false },
+    { IDM_FILE_SAVEAS,     L"Save As",   74, {0}, false },
+    { IDM_FORMAT_WORDWRAP, L"Wrap",      60, {0}, true  },
+    { IDM_FORMAT_FONT,     L"Font",      58, {0}, false },
+    { IDM_VIEW_DARKMODE,   L"Dark",      60, {0}, true  },
+    { IDM_VIEW_ZOOMOUT,    L"-",         34, {0}, false },
+    { IDM_VIEW_ZOOMRESET,  L"100%",      52, {0}, false },
+    { IDM_VIEW_ZOOMIN,     L"+",         34, {0}, false },
+};
+#define NUM_PILLS ((int)(sizeof(g_pills) / sizeof(g_pills[0])))
 
 /* Application state */
 static HINSTANCE    g_hInst          = NULL;
 static HWND         g_hMainWnd       = NULL;
 static HWND         g_hEdit          = NULL;
-static HWND         g_hStatus        = NULL;
 static HFONT        g_hFont          = NULL;
-static HFONT        g_hStatusFont    = NULL;
+static HFONT        g_hUiFont        = NULL;
+static HFONT        g_hUiBoldFont    = NULL;
 static HACCEL       g_hAccel         = NULL;
+static HBRUSH       g_hEditBrush     = NULL;
 
 static WCHAR        g_filePath[MAX_PATH] = {0};
 static bool         g_hasFile        = false;
 static bool         g_isDirty        = false;
 static bool         g_wordWrap       = true;
 static bool         g_showStatusBar  = true;
+static bool         g_darkMode       = true;
 static FileEncoding g_encoding       = ENC_UTF8;
 
 static LOGFONTW     g_baseLogFont    = {0};
@@ -60,11 +125,29 @@ static int          g_baseFontPt     = DEFAULT_FONT_PT;
 static int          g_zoomPct        = 100;
 static UINT         g_dpi            = 96;
 
-/* Status bar caching to avoid redundant redraws */
-static WCHAR        g_lastPart0[64]  = {0};
-static WCHAR        g_lastPart1[64]  = {0};
-static WCHAR        g_lastPart2[32]  = {0};
-static WCHAR        g_lastPart3[32]  = {0};
+static int          g_hoverPill      = -1;
+static int          g_pressPill      = -1;
+static bool         g_trackingMouse  = false;
+
+static RECT         g_rcCard         = {0};
+static RECT         g_rcStatus       = {0};
+static WCHAR        g_statusPos[64]  = L"Ln 1, Col 1";
+static WCHAR        g_statusCnt[64]  = L"0 words  ·  0 chars";
+static WCHAR        g_statusZoom[32] = L"100%";
+static WCHAR        g_statusEnc[32]  = L"UTF-8";
+
+/* Color Palette */
+static COLORREF BgOuterColor(void)      { return g_darkMode ? RGB(15, 20, 32)    : RGB(230, 237, 248); }
+static COLORREF CardBgColor(void)       { return g_darkMode ? RGB(24, 32, 48)    : RGB(255, 255, 255); }
+static COLORREF CardBorderColor(void)   { return g_darkMode ? RGB(68, 86, 120)   : RGB(200, 212, 232); }
+static COLORREF TextColor(void)         { return g_darkMode ? RGB(236, 242, 252) : RGB(24, 32, 48); }
+static COLORREF MutedTextColor(void)    { return g_darkMode ? RGB(152, 168, 196) : RGB(88, 102, 128); }
+static COLORREF PillBgColor(void)       { return g_darkMode ? RGB(34, 44, 66)    : RGB(244, 247, 253); }
+static COLORREF PillHoverColor(void)    { return g_darkMode ? RGB(52, 68, 100)   : RGB(224, 234, 250); }
+static COLORREF PillPressColor(void)    { return g_darkMode ? RGB(40, 56, 86)    : RGB(206, 220, 244); }
+static COLORREF PillBorderColor(void)   { return g_darkMode ? RGB(74, 94, 130)   : RGB(204, 216, 236); }
+static COLORREF AccentColor(void)       { return g_darkMode ? RGB(78, 140, 255)  : RGB(37, 99, 235); }
+static COLORREF AccentTextColor(void)   { return RGB(255, 255, 255); }
 
 static UINT GetWindowDpiSafe(HWND hwnd) {
     static GetDpiForWindowProc pGetDpiForWindow = NULL;
@@ -93,6 +176,54 @@ static UINT GetWindowDpiSafe(HWND hwnd) {
 
 static int ScaleDpi(int px) {
     return MulDiv(px, (int)g_dpi, 96);
+}
+
+static void ApplyGlassBackdrop(HWND hwnd) {
+    HMODULE hDwm = LoadLibraryW(L"dwmapi.dll");
+    if (hDwm) {
+        DwmSetWindowAttributeProc pSetAttr = NULL;
+        DwmExtendFrameIntoClientAreaProc pExtend = NULL;
+        FARPROC fp1 = GetProcAddress(hDwm, "DwmSetWindowAttribute");
+        FARPROC fp2 = GetProcAddress(hDwm, "DwmExtendFrameIntoClientArea");
+        if (fp1) memcpy(&pSetAttr, &fp1, sizeof(pSetAttr));
+        if (fp2) memcpy(&pExtend, &fp2, sizeof(pExtend));
+
+        if (pSetAttr) {
+            BOOL dark = g_darkMode ? TRUE : FALSE;
+            pSetAttr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+
+            DWORD corner = DWMWCP_ROUND;
+            pSetAttr(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+
+            DWORD backdrop = DWMSBT_TRANSIENTWINDOW; /* Acrylic glass on Win11 */
+            pSetAttr(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
+        }
+        if (pExtend) {
+            MARGINS m = { 1, 1, 1, 1 };
+            pExtend(hwnd, &m);
+        }
+        FreeLibrary(hDwm);
+    }
+
+    /* Windows 10 acrylic blur fallback */
+    HMODULE hUser = GetModuleHandleW(L"user32.dll");
+    if (hUser) {
+        SetWindowCompositionAttributeProc pSetWca = NULL;
+        FARPROC fp = GetProcAddress(hUser, "SetWindowCompositionAttribute");
+        if (fp) memcpy(&pSetWca, &fp, sizeof(pSetWca));
+        if (pSetWca) {
+            ACCENT_POLICY accent;
+            ZeroMemory(&accent, sizeof(accent));
+            accent.AccentState = 4; /* ACCENT_ENABLE_ACRYLICBLURBEHIND */
+            accent.AccentFlags = 2;
+            accent.GradientColor = g_darkMode ? 0xD020140F : 0xD0F8EDE6; /* AABBGGRR */
+            WINDOWCOMPOSITIONATTRIBDATA data;
+            data.Attribute = 19; /* WCA_ACCENT_POLICY */
+            data.Data = &accent;
+            data.SizeOfData = sizeof(accent);
+            pSetWca(hwnd, &data);
+        }
+    }
 }
 
 static const WCHAR *EncodingLabel(FileEncoding enc) {
@@ -136,22 +267,29 @@ static void UpdateWindowTitle(void) {
     WCHAR title[MAX_PATH + 64];
     const WCHAR *name = g_hasFile ? GetFileNamePart(g_filePath) : L"Untitled";
     _snwprintf(title, ARRAYSIZE(title), L"%ls%ls - %ls",
-               g_isDirty ? L"*" : L"", name, APP_NAME);
+               g_isDirty ? L"● " : L"", name, APP_NAME);
     title[ARRAYSIZE(title) - 1] = L'\0';
     SetWindowTextW(g_hMainWnd, title);
 }
 
-static void SetStatusTextIfChanged(int part, const WCHAR *text, WCHAR *cache, size_t cacheLen) {
-    if (!g_hStatus) return;
-    if (wcscmp(cache, text) != 0) {
-        wcsncpy(cache, text, cacheLen - 1);
-        cache[cacheLen - 1] = L'\0';
-        SendMessageW(g_hStatus, SB_SETTEXTW, (WPARAM)part, (LPARAM)text);
+static int CountWords(const WCHAR *text, int len) {
+    int words = 0;
+    bool inWord = false;
+    for (int i = 0; i < len; i++) {
+        WCHAR c = text[i];
+        bool isWs = (c == L' ' || c == L'\t' || c == L'\r' || c == L'\n');
+        if (!isWs && !inWord) {
+            words++;
+            inWord = true;
+        } else if (isWs) {
+            inWord = false;
+        }
     }
+    return words;
 }
 
 static void UpdateStatusBar(void) {
-    if (!g_hStatus || !g_hEdit || !g_showStatusBar) return;
+    if (!g_hEdit) return;
 
     DWORD selStart = 0, selEnd = 0;
     SendMessageW(g_hEdit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
@@ -163,62 +301,91 @@ static void UpdateStatusBar(void) {
     if (colNum < 1) colNum = 1;
 
     int charLen = GetWindowTextLengthW(g_hEdit);
-
-    WCHAR p0[64], p1[64], p2[32], p3[32];
-    _snwprintf(p0, ARRAYSIZE(p0), L"  Ln %lld, Col %lld", lineNum, colNum);
-    p0[ARRAYSIZE(p0) - 1] = L'\0';
-
-    if (charLen == 1) {
-        _snwprintf(p1, ARRAYSIZE(p1), L"  1 char");
-    } else {
-        _snwprintf(p1, ARRAYSIZE(p1), L"  %d chars", charLen);
+    int words = 0;
+    if (charLen > 0 && charLen < 2000000) {
+        WCHAR *tmp = (WCHAR *)malloc(((size_t)charLen + 1) * sizeof(WCHAR));
+        if (tmp) {
+            GetWindowTextW(g_hEdit, tmp, charLen + 1);
+            words = CountWords(tmp, charLen);
+            free(tmp);
+        }
     }
-    p1[ARRAYSIZE(p1) - 1] = L'\0';
 
-    _snwprintf(p2, ARRAYSIZE(p2), L"  %d%%", g_zoomPct);
-    p2[ARRAYSIZE(p2) - 1] = L'\0';
+    _snwprintf(g_statusPos, ARRAYSIZE(g_statusPos), L"Ln %lld, Col %lld", lineNum, colNum);
+    g_statusPos[ARRAYSIZE(g_statusPos) - 1] = L'\0';
 
-    _snwprintf(p3, ARRAYSIZE(p3), L"  %ls", EncodingLabel(g_encoding));
-    p3[ARRAYSIZE(p3) - 1] = L'\0';
+    _snwprintf(g_statusCnt, ARRAYSIZE(g_statusCnt), L"%d %ls  ·  %d %ls",
+               words, (words == 1 ? L"word" : L"words"),
+               charLen, (charLen == 1 ? L"char" : L"chars"));
+    g_statusCnt[ARRAYSIZE(g_statusCnt) - 1] = L'\0';
 
-    SetStatusTextIfChanged(0, p0, g_lastPart0, ARRAYSIZE(g_lastPart0));
-    SetStatusTextIfChanged(1, p1, g_lastPart1, ARRAYSIZE(g_lastPart1));
-    SetStatusTextIfChanged(2, p2, g_lastPart2, ARRAYSIZE(g_lastPart2));
-    SetStatusTextIfChanged(3, p3, g_lastPart3, ARRAYSIZE(g_lastPart3));
+    _snwprintf(g_statusZoom, ARRAYSIZE(g_statusZoom), L"%d%%", g_zoomPct);
+    g_statusZoom[ARRAYSIZE(g_statusZoom) - 1] = L'\0';
+
+    _snwprintf(g_statusEnc, ARRAYSIZE(g_statusEnc), L"%ls", EncodingLabel(g_encoding));
+    g_statusEnc[ARRAYSIZE(g_statusEnc) - 1] = L'\0';
+
+    if (g_hMainWnd && g_showStatusBar) {
+        InvalidateRect(g_hMainWnd, &g_rcStatus, FALSE);
+    }
 }
 
-static void UpdateStatusBarParts(int clientWidth) {
-    if (!g_hStatus) return;
-    int encW  = ScaleDpi(96);
-    int zoomW = ScaleDpi(64);
-    int cntW  = ScaleDpi(108);
-    int parts[4];
-    parts[0] = clientWidth - (cntW + zoomW + encW);
-    if (parts[0] < ScaleDpi(120)) parts[0] = ScaleDpi(120);
-    parts[1] = clientWidth - (zoomW + encW);
-    parts[2] = clientWidth - encW;
-    parts[3] = -1;
-    SendMessageW(g_hStatus, SB_SETPARTS, 4, (LPARAM)parts);
+static void RebuildThemeBrush(void) {
+    if (g_hEditBrush) DeleteObject(g_hEditBrush);
+    g_hEditBrush = CreateSolidBrush(CardBgColor());
 }
 
 static void LayoutChildren(int clientWidth, int clientHeight) {
-    int statusHeight = 0;
-    if (g_hStatus) {
-        if (g_showStatusBar) {
-            ShowWindow(g_hStatus, SW_SHOW);
-            SendMessageW(g_hStatus, WM_SIZE, 0, 0);
-            UpdateStatusBarParts(clientWidth);
-            RECT rcStatus;
-            GetWindowRect(g_hStatus, &rcStatus);
-            statusHeight = rcStatus.bottom - rcStatus.top;
-        } else {
-            ShowWindow(g_hStatus, SW_HIDE);
+    int pad = ScaleDpi(14);
+    int topBarH = ScaleDpi(44);
+    int gap = ScaleDpi(6);
+    int pillH = ScaleDpi(30);
+    int statusH = g_showStatusBar ? ScaleDpi(30) : 0;
+
+    int x = pad;
+    int pillY = (topBarH + ScaleDpi(8) - pillH) / 2;
+    for (int i = 0; i < NUM_PILLS; i++) {
+        int w = ScaleDpi(g_pills[i].widthDp);
+        /* Right-align zoom & theme pills when space allows */
+        if (i == 6) {
+            int rightW = 0;
+            for (int j = 6; j < NUM_PILLS; j++) {
+                rightW += ScaleDpi(g_pills[j].widthDp) + (j > 6 ? gap : 0);
+            }
+            int rx = clientWidth - pad - rightW;
+            if (rx > x + gap) x = rx;
         }
+        g_pills[i].rc.left   = x;
+        g_pills[i].rc.top    = pillY;
+        g_pills[i].rc.right  = x + w;
+        g_pills[i].rc.bottom = pillY + pillH;
+        x += w + gap;
     }
+
+    int cardTop = topBarH + ScaleDpi(8);
+    int cardBottom = clientHeight - statusH - ScaleDpi(10);
+    if (cardBottom < cardTop + ScaleDpi(40)) cardBottom = cardTop + ScaleDpi(40);
+
+    g_rcCard.left   = pad;
+    g_rcCard.top    = cardTop;
+    g_rcCard.right  = clientWidth - pad;
+    g_rcCard.bottom = cardBottom;
+
+    g_rcStatus.left   = pad;
+    g_rcStatus.top    = cardBottom + ScaleDpi(4);
+    g_rcStatus.right  = clientWidth - pad;
+    g_rcStatus.bottom = clientHeight - ScaleDpi(4);
+
     if (g_hEdit) {
-        int editH = clientHeight - statusHeight;
-        if (editH < 0) editH = 0;
-        MoveWindow(g_hEdit, 0, 0, clientWidth, editH, TRUE);
+        int innerPadX = ScaleDpi(16);
+        int innerPadY = ScaleDpi(12);
+        int ex = g_rcCard.left + innerPadX;
+        int ey = g_rcCard.top + innerPadY;
+        int ew = (g_rcCard.right - g_rcCard.left) - innerPadX * 2;
+        int eh = (g_rcCard.bottom - g_rcCard.top) - innerPadY * 2;
+        if (ew < 10) ew = 10;
+        if (eh < 10) eh = 10;
+        MoveWindow(g_hEdit, ex, ey, ew, eh, TRUE);
     }
 }
 
@@ -232,34 +399,30 @@ static void RebuildFonts(void) {
 
     HFONT newFont = CreateFontIndirectW(&lf);
     if (newFont) {
-        if (g_hEdit) {
-            SendMessageW(g_hEdit, WM_SETFONT, (WPARAM)newFont, TRUE);
-        }
+        if (g_hEdit) SendMessageW(g_hEdit, WM_SETFONT, (WPARAM)newFont, TRUE);
         if (g_hFont) DeleteObject(g_hFont);
         g_hFont = newFont;
     }
 
-    LOGFONTW slf;
-    ZeroMemory(&slf, sizeof(slf));
-    slf.lfHeight = -MulDiv(9, (int)g_dpi, 72);
-    slf.lfWeight = FW_NORMAL;
-    slf.lfCharSet = DEFAULT_CHARSET;
-    slf.lfQuality = CLEARTYPE_QUALITY;
-    wcsncpy(slf.lfFaceName, L"Segoe UI", LF_FACESIZE - 1);
-    HFONT newStatusFont = CreateFontIndirectW(&slf);
-    if (newStatusFont) {
-        if (g_hStatus) {
-            SendMessageW(g_hStatus, WM_SETFONT, (WPARAM)newStatusFont, TRUE);
-        }
-        if (g_hStatusFont) DeleteObject(g_hStatusFont);
-        g_hStatusFont = newStatusFont;
+    LOGFONTW uf;
+    ZeroMemory(&uf, sizeof(uf));
+    uf.lfHeight = -MulDiv(9, (int)g_dpi, 72);
+    uf.lfWeight = FW_NORMAL;
+    uf.lfCharSet = DEFAULT_CHARSET;
+    uf.lfQuality = CLEARTYPE_QUALITY;
+    wcsncpy(uf.lfFaceName, L"Segoe UI", LF_FACESIZE - 1);
+    HFONT newUi = CreateFontIndirectW(&uf);
+    if (newUi) {
+        if (g_hUiFont) DeleteObject(g_hUiFont);
+        g_hUiFont = newUi;
     }
-}
 
-static void ApplyEditMargins(void) {
-    if (!g_hEdit) return;
-    int m = ScaleDpi(10);
-    SendMessageW(g_hEdit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(m, m));
+    uf.lfWeight = FW_SEMIBOLD;
+    HFONT newUiBold = CreateFontIndirectW(&uf);
+    if (newUiBold) {
+        if (g_hUiBoldFont) DeleteObject(g_hUiBoldFont);
+        g_hUiBoldFont = newUiBold;
+    }
 }
 
 static void SetZoom(int newZoom) {
@@ -269,6 +432,103 @@ static void SetZoom(int newZoom) {
     g_zoomPct = newZoom;
     RebuildFonts();
     UpdateStatusBar();
+    if (g_hMainWnd) InvalidateRect(g_hMainWnd, NULL, FALSE);
+}
+
+static void DrawRoundedRect(HDC hdc, const RECT *rc, int radius, COLORREF fill, COLORREF border) {
+    HBRUSH br = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ oldBr = SelectObject(hdc, br);
+    HGDIOBJ oldPen = SelectObject(hdc, pen);
+    RoundRect(hdc, rc->left, rc->top, rc->right, rc->bottom, radius, radius);
+    SelectObject(hdc, oldBr);
+    SelectObject(hdc, oldPen);
+    DeleteObject(br);
+    DeleteObject(pen);
+}
+
+static void PaintGlassUI(HWND hwnd, HDC hdc) {
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return;
+
+    HDC mem = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+
+    /* Background fill */
+    HBRUSH bgBr = CreateSolidBrush(BgOuterColor());
+    FillRect(mem, &rc, bgBr);
+    DeleteObject(bgBr);
+
+    /* Top subtle accent glow line */
+    HBRUSH accentLine = CreateSolidBrush(AccentColor());
+    RECT topLine = { 0, 0, w, ScaleDpi(2) };
+    FillRect(mem, &topLine, accentLine);
+    DeleteObject(accentLine);
+
+    /* Draw Glass Pill Toolbar Buttons */
+    SetBkMode(mem, TRANSPARENT);
+    int pillRad = ScaleDpi(12);
+    for (int i = 0; i < NUM_PILLS; i++) {
+        const PillButton *p = &g_pills[i];
+        bool isActive = (p->id == IDM_FORMAT_WORDWRAP && g_wordWrap) ||
+                        (p->id == IDM_VIEW_DARKMODE && g_darkMode);
+        bool isHover  = (i == g_hoverPill);
+        bool isPress  = (i == g_pressPill);
+
+        COLORREF fill   = isActive ? AccentColor()
+                        : isPress  ? PillPressColor()
+                        : isHover  ? PillHoverColor()
+                                   : PillBgColor();
+        COLORREF border = isActive ? AccentColor() : PillBorderColor();
+        COLORREF txtCol = isActive ? AccentTextColor() : TextColor();
+
+        DrawRoundedRect(mem, &p->rc, pillRad, fill, border);
+
+        const WCHAR *label = p->label;
+        if (p->id == IDM_VIEW_ZOOMRESET) label = g_statusZoom;
+        else if (p->id == IDM_VIEW_DARKMODE) label = g_darkMode ? L"Dark" : L"Light";
+
+        HGDIOBJ oldFont = SelectObject(mem, isActive ? g_hUiBoldFont : g_hUiFont);
+        SetTextColor(mem, txtCol);
+        RECT tr = p->rc;
+        DrawTextW(mem, label, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(mem, oldFont);
+    }
+
+    /* Draw Main Glass Editor Card */
+    int cardRad = ScaleDpi(16);
+    DrawRoundedRect(mem, &g_rcCard, cardRad, CardBgColor(), CardBorderColor());
+
+    /* Draw Bottom Status Bar */
+    if (g_showStatusBar) {
+        HGDIOBJ oldFont = SelectObject(mem, g_hUiFont);
+        SetTextColor(mem, MutedTextColor());
+
+        RECT rLeft = g_rcStatus;
+        rLeft.left += ScaleDpi(6);
+        DrawTextW(mem, g_statusPos, -1, &rLeft, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        RECT rCenter = g_rcStatus;
+        DrawTextW(mem, g_statusCnt, -1, &rCenter, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        WCHAR rightTxt[80];
+        _snwprintf(rightTxt, ARRAYSIZE(rightTxt), L"%ls   ·   %ls", g_statusZoom, g_statusEnc);
+        rightTxt[ARRAYSIZE(rightTxt) - 1] = L'\0';
+        RECT rRight = g_rcStatus;
+        rRight.right -= ScaleDpi(6);
+        DrawTextW(mem, rightTxt, -1, &rRight, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(mem, oldFont);
+    }
+
+    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
 }
 
 static LRESULT CALLBACK EditSubclassProc(
@@ -318,12 +578,17 @@ static bool CreateEditControl(HWND hParent, const WCHAR *initialText) {
 
     g_hEdit = hNew;
     SendMessageW(g_hEdit, EM_SETLIMITTEXT, 0, 0);
-    if (g_hFont) {
-        SendMessageW(g_hEdit, WM_SETFONT, (WPARAM)g_hFont, TRUE);
-    }
-    ApplyEditMargins();
+    if (g_hFont) SendMessageW(g_hEdit, WM_SETFONT, (WPARAM)g_hFont, TRUE);
     SetWindowSubclass(g_hEdit, EditSubclassProc, EDIT_SUBCLASS_ID, 0);
     return true;
+}
+
+static void ToggleDarkMode(void) {
+    g_darkMode = !g_darkMode;
+    RebuildThemeBrush();
+    ApplyGlassBackdrop(g_hMainWnd);
+    if (g_hEdit) InvalidateRect(g_hEdit, NULL, TRUE);
+    InvalidateRect(g_hMainWnd, NULL, TRUE);
 }
 
 static void ToggleWordWrap(void) {
@@ -352,15 +617,9 @@ static void ToggleWordWrap(void) {
         GetClientRect(g_hMainWnd, &rc);
         LayoutChildren(rc.right - rc.left, rc.bottom - rc.top);
         SetFocus(g_hEdit);
-
-        HMENU hMenu = GetMenu(g_hMainWnd);
-        if (hMenu) {
-            CheckMenuItem(hMenu, IDM_FORMAT_WORDWRAP,
-                          MF_BYCOMMAND | (g_wordWrap ? MF_CHECKED : MF_UNCHECKED));
-        }
+        InvalidateRect(g_hMainWnd, NULL, FALSE);
         UpdateStatusBar();
     } else {
-        /* Revert flag on unexpected failure */
         g_wordWrap = !g_wordWrap;
         g_hEdit = hOld;
     }
@@ -368,24 +627,7 @@ static void ToggleWordWrap(void) {
     free(text);
 }
 
-static void ToggleStatusBar(void) {
-    g_showStatusBar = !g_showStatusBar;
-    HMENU hMenu = GetMenu(g_hMainWnd);
-    if (hMenu) {
-        CheckMenuItem(hMenu, IDM_VIEW_STATUSBAR,
-                      MF_BYCOMMAND | (g_showStatusBar ? MF_CHECKED : MF_UNCHECKED));
-    }
-    RECT rc;
-    GetClientRect(g_hMainWnd, &rc);
-    LayoutChildren(rc.right - rc.left, rc.bottom - rc.top);
-    if (g_showStatusBar) {
-        UpdateStatusBar();
-    }
-}
-
-/* Normalize CR/LF/CRLF -> CRLF so Win32 EDIT control displays lines accurately. */
 static WCHAR *NormalizeToCRLF(const WCHAR *src, size_t srcLen) {
-    /* First pass: exact output length */
     size_t outLen = 0;
     for (size_t i = 0; i < srcLen; i++) {
         if (src[i] == L'\r') {
@@ -418,7 +660,6 @@ static WCHAR *NormalizeToCRLF(const WCHAR *src, size_t srcLen) {
     return out;
 }
 
-/* Replace embedded NULs with spaces so EDIT doesn't truncate silently. */
 static void SanitizeEmbeddedNuls(WCHAR *buf, size_t len) {
     for (size_t i = 0; i < len; i++) {
         if (buf[i] == L'\0') buf[i] = L' ';
@@ -477,7 +718,6 @@ static bool LoadFileFromPath(const WCHAR *path) {
     FileEncoding enc = ENC_UTF8;
     const unsigned char *payload = raw;
     size_t payloadLen = totalRead;
-
     WCHAR *wide = NULL;
     size_t wideLen = 0;
 
@@ -496,7 +736,6 @@ static bool LoadFileFromPath(const WCHAR *path) {
         wide = (WCHAR *)malloc((wideLen + 1) * sizeof(WCHAR));
         if (!wide) {
             free(raw);
-            MessageBoxW(g_hMainWnd, L"Out of memory while decoding file.", APP_NAME, MB_OK | MB_ICONERROR);
             return false;
         }
         if (payloadLen > 0) memcpy(wide, payload, payloadLen);
@@ -513,13 +752,11 @@ static bool LoadFileFromPath(const WCHAR *path) {
         DWORD flags = MB_ERR_INVALID_CHARS;
         int needed = MultiByteToWideChar(cp, flags, (const char *)payload, (int)payloadLen, NULL, 0);
         if (needed == 0 && enc == ENC_UTF8) {
-            /* Fall back to system ANSI code page */
             cp = CP_ACP;
             flags = 0;
             enc = ENC_ANSI;
             needed = MultiByteToWideChar(cp, flags, (const char *)payload, (int)payloadLen, NULL, 0);
         } else if (needed == 0) {
-            /* UTF-8 BOM but invalid byte sequence: decode permissively */
             flags = 0;
             needed = MultiByteToWideChar(cp, flags, (const char *)payload, (int)payloadLen, NULL, 0);
         }
@@ -531,7 +768,6 @@ static bool LoadFileFromPath(const WCHAR *path) {
         wide = (WCHAR *)malloc(((size_t)needed + 1) * sizeof(WCHAR));
         if (!wide) {
             free(raw);
-            MessageBoxW(g_hMainWnd, L"Out of memory while decoding file.", APP_NAME, MB_OK | MB_ICONERROR);
             return false;
         }
         MultiByteToWideChar(cp, flags, (const char *)payload, (int)payloadLen, wide, needed);
@@ -543,11 +779,7 @@ static bool LoadFileFromPath(const WCHAR *path) {
     SanitizeEmbeddedNuls(wide, wideLen);
     WCHAR *normalized = NormalizeToCRLF(wide, wideLen);
     free(wide);
-
-    if (!normalized) {
-        MessageBoxW(g_hMainWnd, L"Out of memory while loading text.", APP_NAME, MB_OK | MB_ICONERROR);
-        return false;
-    }
+    if (!normalized) return false;
 
     SetWindowTextW(g_hEdit, normalized);
     free(normalized);
@@ -583,10 +815,7 @@ static bool WriteAllBytes(HANDLE hFile, const unsigned char *data, size_t len) {
 static bool SaveFileToPath(const WCHAR *path) {
     int textLen = GetWindowTextLengthW(g_hEdit);
     WCHAR *text = (WCHAR *)malloc(((size_t)textLen + 1) * sizeof(WCHAR));
-    if (!text) {
-        MessageBoxW(g_hMainWnd, L"Out of memory while saving file.", APP_NAME, MB_OK | MB_ICONERROR);
-        return false;
-    }
+    if (!text) return false;
     GetWindowTextW(g_hEdit, text, textLen + 1);
 
     HANDLE hFile = CreateFileW(path, GENERIC_WRITE, 0, NULL,
@@ -659,11 +888,8 @@ static bool SaveFileToPath(const WCHAR *path) {
 
 static bool DoSaveAs(void) {
     WCHAR path[MAX_PATH] = {0};
-    if (g_hasFile) {
-        wcsncpy(path, g_filePath, MAX_PATH - 1);
-    } else {
-        wcscpy(path, L"note.txt");
-    }
+    if (g_hasFile) wcsncpy(path, g_filePath, MAX_PATH - 1);
+    else wcscpy(path, L"note.txt");
 
     OPENFILENAMEW ofn;
     ZeroMemory(&ofn, sizeof(ofn));
@@ -684,23 +910,16 @@ static bool DoSave(void) {
     return DoSaveAs();
 }
 
-/* Returns true if it is safe to proceed (user saved or discarded changes). */
 static bool ConfirmSaveChanges(void) {
     if (!g_isDirty) return true;
-
     WCHAR msg[MAX_PATH + 80];
     const WCHAR *name = g_hasFile ? GetFileNamePart(g_filePath) : L"Untitled";
     _snwprintf(msg, ARRAYSIZE(msg), L"Do you want to save changes to %ls?", name);
     msg[ARRAYSIZE(msg) - 1] = L'\0';
 
-    int choice = MessageBoxW(g_hMainWnd, msg, APP_NAME,
-                             MB_YESNOCANCEL | MB_ICONQUESTION);
-    if (choice == IDYES) {
-        return DoSave();
-    }
-    if (choice == IDNO) {
-        return true;
-    }
+    int choice = MessageBoxW(g_hMainWnd, msg, APP_NAME, MB_YESNOCANCEL | MB_ICONQUESTION);
+    if (choice == IDYES) return DoSave();
+    if (choice == IDNO) return true;
     return false;
 }
 
@@ -719,7 +938,6 @@ static void DoNew(void) {
 
 static void DoOpen(void) {
     if (!ConfirmSaveChanges()) return;
-
     WCHAR path[MAX_PATH] = {0};
     OPENFILENAMEW ofn;
     ZeroMemory(&ofn, sizeof(ofn));
@@ -729,7 +947,6 @@ static void DoOpen(void) {
     ofn.lpstrFile   = path;
     ofn.nMaxFile    = MAX_PATH;
     ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
-
     if (!GetOpenFileNameW(&ofn)) return;
     LoadFileFromPath(path);
 }
@@ -754,47 +971,20 @@ static void DoSelectFont(void) {
         g_zoomPct = 100;
         RebuildFonts();
         UpdateStatusBar();
+        InvalidateRect(g_hMainWnd, NULL, FALSE);
     }
 }
 
 static void DoInsertTimeDate(void) {
     SYSTEMTIME st;
     GetLocalTime(&st);
-
     WCHAR timeBuf[64], dateBuf[64], combined[160];
     GetTimeFormatW(LOCALE_USER_DEFAULT, TIME_NOSECONDS, &st, NULL, timeBuf, ARRAYSIZE(timeBuf));
     GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, &st, NULL, dateBuf, ARRAYSIZE(dateBuf));
     _snwprintf(combined, ARRAYSIZE(combined), L"%ls %ls", timeBuf, dateBuf);
     combined[ARRAYSIZE(combined) - 1] = L'\0';
-
     SendMessageW(g_hEdit, EM_REPLACESEL, TRUE, (LPARAM)combined);
     UpdateStatusBar();
-}
-
-static void UpdateEditMenuState(HMENU hMenu) {
-    if (!g_hEdit) return;
-    BOOL canUndo = (BOOL)SendMessageW(g_hEdit, EM_CANUNDO, 0, 0);
-    DWORD start = 0, end = 0;
-    SendMessageW(g_hEdit, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
-    BOOL hasSel = (end > start);
-    BOOL canPaste = IsClipboardFormatAvailable(CF_UNICODETEXT) ||
-                    IsClipboardFormatAvailable(CF_TEXT);
-
-    EnableMenuItem(hMenu, IDM_EDIT_UNDO,   MF_BYCOMMAND | (canUndo  ? MF_ENABLED : MF_GRAYED));
-    EnableMenuItem(hMenu, IDM_EDIT_CUT,    MF_BYCOMMAND | (hasSel   ? MF_ENABLED : MF_GRAYED));
-    EnableMenuItem(hMenu, IDM_EDIT_COPY,   MF_BYCOMMAND | (hasSel   ? MF_ENABLED : MF_GRAYED));
-    EnableMenuItem(hMenu, IDM_EDIT_DELETE, MF_BYCOMMAND | (hasSel   ? MF_ENABLED : MF_GRAYED));
-    EnableMenuItem(hMenu, IDM_EDIT_PASTE,  MF_BYCOMMAND | (canPaste ? MF_ENABLED : MF_GRAYED));
-}
-
-static void ShowAboutDialog(void) {
-    MessageBoxW(
-        g_hMainWnd,
-        L"Simple Notes v1.0\n\n"
-        L"A fast, lightweight, zero-dependency notepad for Windows.\n"
-        L"Supports UTF-8, UTF-16 LE, ANSI, Word Wrap, Zoom, and Drag & Drop.",
-        L"About Simple Notes",
-        MB_OK | MB_ICONINFORMATION);
 }
 
 static void InitDefaultFont(void) {
@@ -809,26 +999,25 @@ static void InitDefaultFont(void) {
     g_baseFontPt = DEFAULT_FONT_PT;
 }
 
+static int HitTestPill(int x, int y) {
+    POINT pt = { x, y };
+    for (int i = 0; i < NUM_PILLS; i++) {
+        if (PtInRect(&g_pills[i].rc, pt)) return i;
+    }
+    return -1;
+}
+
 static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_CREATE: {
             g_hMainWnd = hwnd;
             g_dpi = GetWindowDpiSafe(hwnd);
             InitDefaultFont();
+            RebuildThemeBrush();
             RebuildFonts();
+            ApplyGlassBackdrop(hwnd);
 
-            if (!CreateEditControl(hwnd, L"")) {
-                return -1;
-            }
-
-            g_hStatus = CreateWindowExW(
-                0, STATUSCLASSNAMEW, NULL,
-                WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP,
-                0, 0, 0, 0,
-                hwnd, (HMENU)(INT_PTR)IDC_STATUSBAR, g_hInst, NULL);
-            if (g_hStatus && g_hStatusFont) {
-                SendMessageW(g_hStatus, WM_SETFONT, (WPARAM)g_hStatusFont, TRUE);
-            }
+            if (!CreateEditControl(hwnd, L"")) return -1;
 
             DragAcceptFiles(hwnd, TRUE);
 
@@ -841,6 +1030,79 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         }
 
+        case WM_ERASEBKGND:
+            return 1; /* Double-buffered in WM_PAINT */
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            PaintGlassUI(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+
+        case WM_CTLCOLOREDIT: {
+            HDC hdcEdit = (HDC)wParam;
+            SetTextColor(hdcEdit, TextColor());
+            SetBkColor(hdcEdit, CardBgColor());
+            return (LRESULT)g_hEditBrush;
+        }
+
+        case WM_MOUSEMOVE: {
+            int x = (int)(short)LOWORD(lParam);
+            int y = (int)(short)HIWORD(lParam);
+            if (!g_trackingMouse) {
+                TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+                g_trackingMouse = true;
+            }
+            int idx = HitTestPill(x, y);
+            if (idx != g_hoverPill) {
+                g_hoverPill = idx;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            SetCursor(LoadCursorW(NULL, idx >= 0 ? IDC_HAND : IDC_ARROW));
+            return 0;
+        }
+
+        case WM_MOUSELEAVE:
+            g_trackingMouse = false;
+            if (g_hoverPill != -1 || g_pressPill != -1) {
+                g_hoverPill = -1;
+                g_pressPill = -1;
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
+            return 0;
+
+        case WM_LBUTTONDOWN: {
+            int idx = HitTestPill((int)(short)LOWORD(lParam), (int)(short)HIWORD(lParam));
+            if (idx >= 0) {
+                g_pressPill = idx;
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, NULL, FALSE);
+                return 0;
+            }
+            break;
+        }
+
+        case WM_LBUTTONUP: {
+            int x = (int)(short)LOWORD(lParam);
+            int y = (int)(short)HIWORD(lParam);
+            int pressed = g_pressPill;
+            if (pressed >= 0) {
+                ReleaseCapture();
+                g_pressPill = -1;
+                int released = HitTestPill(x, y);
+                InvalidateRect(hwnd, NULL, FALSE);
+                if (released == pressed) {
+                    SendMessageW(hwnd, WM_COMMAND, (WPARAM)g_pills[pressed].id, 0);
+                }
+                SetFocus(g_hEdit);
+                return 0;
+            }
+            break;
+        }
+
         case WM_SETFOCUS:
             if (g_hEdit) SetFocus(g_hEdit);
             return 0;
@@ -848,6 +1110,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         case WM_SIZE:
             if (wParam != SIZE_MINIMIZED) {
                 LayoutChildren(LOWORD(lParam), HIWORD(lParam));
+                InvalidateRect(hwnd, NULL, FALSE);
             }
             return 0;
 
@@ -861,17 +1124,13 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                          suggested->bottom - suggested->top,
                          SWP_NOZORDER | SWP_NOACTIVATE);
             RebuildFonts();
-            ApplyEditMargins();
             RECT rc;
             GetClientRect(hwnd, &rc);
             LayoutChildren(rc.right - rc.left, rc.bottom - rc.top);
+            InvalidateRect(hwnd, NULL, FALSE);
             UpdateStatusBar();
             return 0;
         }
-
-        case WM_INITMENUPOPUP:
-            UpdateEditMenuState((HMENU)wParam);
-            return 0;
 
         case WM_DROPFILES: {
             HDROP hDrop = (HDROP)wParam;
@@ -879,9 +1138,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             if (DragQueryFileW(hDrop, 0, droppedPath, MAX_PATH) > 0) {
                 DWORD attrs = GetFileAttributesW(droppedPath);
                 if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
-                    if (ConfirmSaveChanges()) {
-                        LoadFileFromPath(droppedPath);
-                    }
+                    if (ConfirmSaveChanges()) LoadFileFromPath(droppedPath);
                 }
             }
             DragFinish(hDrop);
@@ -913,56 +1170,33 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 case IDM_FILE_SAVE:      DoSave(); break;
                 case IDM_FILE_SAVEAS:    DoSaveAs(); break;
                 case IDM_FILE_EXIT:      SendMessageW(hwnd, WM_CLOSE, 0, 0); break;
-
-                case IDM_EDIT_UNDO:
-                    SendMessageW(g_hEdit, EM_UNDO, 0, 0);
-                    UpdateStatusBar();
-                    break;
-                case IDM_EDIT_CUT:
-                    SendMessageW(g_hEdit, WM_CUT, 0, 0);
-                    UpdateStatusBar();
-                    break;
-                case IDM_EDIT_COPY:
-                    SendMessageW(g_hEdit, WM_COPY, 0, 0);
-                    break;
-                case IDM_EDIT_PASTE:
-                    SendMessageW(g_hEdit, WM_PASTE, 0, 0);
-                    UpdateStatusBar();
-                    break;
-                case IDM_EDIT_DELETE:
-                    SendMessageW(g_hEdit, WM_CLEAR, 0, 0);
-                    UpdateStatusBar();
-                    break;
-                case IDM_EDIT_SELECTALL:
-                    SendMessageW(g_hEdit, EM_SETSEL, 0, -1);
-                    UpdateStatusBar();
-                    break;
-                case IDM_EDIT_TIMEDATE:
-                    DoInsertTimeDate();
-                    break;
-
+                case IDM_EDIT_UNDO:      SendMessageW(g_hEdit, EM_UNDO, 0, 0); UpdateStatusBar(); break;
+                case IDM_EDIT_CUT:       SendMessageW(g_hEdit, WM_CUT, 0, 0); UpdateStatusBar(); break;
+                case IDM_EDIT_COPY:      SendMessageW(g_hEdit, WM_COPY, 0, 0); break;
+                case IDM_EDIT_PASTE:     SendMessageW(g_hEdit, WM_PASTE, 0, 0); UpdateStatusBar(); break;
+                case IDM_EDIT_DELETE:    SendMessageW(g_hEdit, WM_CLEAR, 0, 0); UpdateStatusBar(); break;
+                case IDM_EDIT_SELECTALL: SendMessageW(g_hEdit, EM_SETSEL, 0, -1); UpdateStatusBar(); break;
+                case IDM_EDIT_TIMEDATE:  DoInsertTimeDate(); break;
                 case IDM_FORMAT_WORDWRAP: ToggleWordWrap(); break;
                 case IDM_FORMAT_FONT:     DoSelectFont(); break;
+                case IDM_VIEW_DARKMODE:   ToggleDarkMode(); break;
                 case IDM_VIEW_ZOOMIN:     SetZoom(g_zoomPct + ZOOM_STEP); break;
                 case IDM_VIEW_ZOOMOUT:    SetZoom(g_zoomPct - ZOOM_STEP); break;
                 case IDM_VIEW_ZOOMRESET:  SetZoom(100); break;
-                case IDM_VIEW_STATUSBAR:  ToggleStatusBar(); break;
-
-                case IDM_HELP_ABOUT:      ShowAboutDialog(); break;
                 default: break;
             }
             return 0;
         }
 
         case WM_CLOSE:
-            if (ConfirmSaveChanges()) {
-                DestroyWindow(hwnd);
-            }
+            if (ConfirmSaveChanges()) DestroyWindow(hwnd);
             return 0;
 
         case WM_DESTROY:
             if (g_hFont)       { DeleteObject(g_hFont); g_hFont = NULL; }
-            if (g_hStatusFont) { DeleteObject(g_hStatusFont); g_hStatusFont = NULL; }
+            if (g_hUiFont)     { DeleteObject(g_hUiFont); g_hUiFont = NULL; }
+            if (g_hUiBoldFont) { DeleteObject(g_hUiBoldFont); g_hUiBoldFont = NULL; }
+            if (g_hEditBrush)  { DeleteObject(g_hEditBrush); g_hEditBrush = NULL; }
             PostQuitMessage(0);
             return 0;
     }
@@ -976,6 +1210,7 @@ static HACCEL BuildAccelerators(void) {
         { FVIRTKEY | FCONTROL,          'O',           IDM_FILE_OPEN      },
         { FVIRTKEY | FCONTROL,          'S',           IDM_FILE_SAVE      },
         { FVIRTKEY | FCONTROL | FSHIFT, 'S',           IDM_FILE_SAVEAS    },
+        { FVIRTKEY | FCONTROL,          'D',           IDM_VIEW_DARKMODE  },
         { FVIRTKEY | FCONTROL,          'A',           IDM_EDIT_SELECTALL },
         { FVIRTKEY | FCONTROL,          'Z',           IDM_EDIT_UNDO      },
         { FVIRTKEY | FCONTROL,          'X',           IDM_EDIT_CUT       },
@@ -998,9 +1233,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
 
     g_hInst = hInstance;
 
-    INITCOMMONCONTROLSEX icc;
-    icc.dwSize = sizeof(icc);
-    icc.dwICC  = ICC_BAR_CLASSES;
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_BAR_CLASSES };
     InitCommonControlsEx(&icc);
 
     WNDCLASSEXW wc;
@@ -1014,8 +1247,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
                                          IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
                                          GetSystemMetrics(SM_CYSMICON), LR_SHARED);
     wc.hCursor       = LoadCursorW(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
-    wc.lpszMenuName  = MAKEINTRESOURCEW(IDM_MAINMENU);
+    wc.hbrBackground = NULL;
+    wc.lpszMenuName  = NULL; /* Modern glass pill toolbar replaces classic menu bar */
     wc.lpszClassName = WINDOW_CLASS_NAME;
 
     if (!RegisterClassExW(&wc)) {
@@ -1023,10 +1256,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
         return 1;
     }
 
-    /* Scale initial window size using system DPI and center on screen work area */
     UINT sysDpi = GetWindowDpiSafe(NULL);
-    int winW = MulDiv(860, (int)sysDpi, 96);
-    int winH = MulDiv(580, (int)sysDpi, 96);
+    int winW = MulDiv(920, (int)sysDpi, 96);
+    int winH = MulDiv(620, (int)sysDpi, 96);
 
     RECT wa;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
@@ -1047,7 +1279,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLi
 
     g_hAccel = BuildAccelerators();
 
-    /* Open file passed via command line (e.g. "SimpleNotes.exe mynote.txt") */
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv && argc >= 2 && argv[1][0] != L'\0') {
