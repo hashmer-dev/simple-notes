@@ -1,0 +1,5 @@
+*.o
+*.obj
+*.log
+__pycache__/
+*.pyc
